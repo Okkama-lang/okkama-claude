@@ -1,0 +1,1085 @@
+module claude;
+
+// A typed client of the Claude Messages API (POST /v1/messages), whole or
+// streamed, with tool use, usage, request ids and distinct failure states.
+//
+//     let claude = Claude(key: Environment().text("ANTHROPIC_API_KEY"));
+//     let reply = await claude.message(MessageRequest(model: "claude-opus-5-5", turns: [UserTurn("Hi")]));
+//     reply.text();                                   // the text blocks, joined
+//
+//     let stream = await claude.stream(request);
+//     loop {
+//         let event = await stream.event();           // MessageStreamEnded after the last
+//         if event.kind() == StreamKind.text_delta { Stdout().write(event.text()); }
+//     }
+//     let whole = await stream.message();             // the rest read, the message assembled
+//
+// A reply says why it stopped (end_turn, tool_use, max_tokens, refusal, …).
+// Tool calls come back as ToolUse (id, name, input); the reply goes back
+// unchanged as a ReplyTurn and the results as a ToolResultsTurn. An HTTP
+// failure is ClaudeFailure: rate_limited (429, with retry-after), overloaded
+// (529), unauthorized (401), api (any other status, with the error's type and
+// message) and malformed; each carries the request-id. An error event inside
+// a stream is a StreamKind.error event, and message() throws it as a failure.
+// Event and delta types this package does not know are StreamKind.other,
+// never a failure. The key goes only in the x-api-key header.
+
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging, ClientResponse;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take JsonBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "http/sse" take ServerEvents, EventStreamEnded;
+import "async/atomic" take Atomic;
+import "strings/parse" take Number;
+
+// Why a call failed.
+enum ClaudeFailure is Error = (
+    // HTTP 429 (or a rate_limit_error event): wait retry_after seconds (0 when not said).
+    rate_limited(retry_after is int, request_id is string),
+    // HTTP 529 (or an overloaded_error event): the API is busy; retry with backoff.
+    overloaded(request_id is string),
+    // HTTP 401: a missing, wrong or revoked key.
+    unauthorized(request_id is string),
+    // Any other failure, with the API's error type and message; status is
+    // 200 for an error event inside a stream.
+    api(status is int, kind is string, message is string, request_id is string),
+    // An answer that is not what the API documents.
+    malformed(reason is string)
+);
+
+// The end of a stream: no event after the last.
+enum MessageStreamEnded is Error = (
+    // The stream has no more events.
+    ended
+);
+
+// The client.
+object Claude {
+    has key, base, version is string;
+    has client is Exchanging;
+
+    // The API at base (https://api.anthropic.com) with key, speaking the API
+    // version given (the anthropic-version header).
+    Claude(
+        key is string,
+        base is string = "https://api.anthropic.com",
+        version is string = "2026-10-21",
+        client is Exchanging = HttpClient()
+    ) {
+        confirm key != "" else throw ClaudeFailure.malformed("an empty API key");
+        self.key = key;
+        self.base = base;
+        self.version = version;
+        self.client = client;
+    }
+
+    // The whole reply to request.
+    async message(request is MessageRequest) is ClaudeMessage {
+        let reply = await client.response(self.post(request.json(false)));
+        let text = await reply.text();
+        let answer = ClaudeAnswer(reply);
+        answer.checked(text);
+        ClaudeMessage(json: ClaudeJson(text).root(), request_id: answer.request_id(""));
+    }
+
+    // The reply to request as a stream of events.
+    async stream(request is MessageRequest) is MessageStream {
+        let reply = await client.response(self.post(request.json(true)));
+        let answer = ClaudeAnswer(reply);
+        if StatusCode(reply::Head::status).number() != 200 {
+            answer.checked(await reply.text());
+        }
+        MessageStream(
+            client: client,
+            reply: reply,
+            events: ServerEvents(reply.reading()),
+            request_id: answer.request_id("")
+        );
+    }
+
+    hidden post(body is Json) is Request {
+        Request(
+            url: base + "/v1/messages",
+            method: Method.post,
+            content: JsonBody(body),
+            headers: Headers(
+                entries: [
+                    Header(name: "x-api-key", value: key),
+                    Header(name: "anthropic-version", value: version)
+                ]
+            )
+        );
+    }
+}
+
+// What to ask: the model, the conversation, the tools and the limits.
+object MessageRequest {
+    has model, system, effort is string;
+    has turns is @Turn;
+    has tools is @ClaudeTool;
+    has max_tokens is int;
+
+    // turns for model, at most max_tokens of output; a system prompt, tools
+    // and an effort (low, medium, high, xhigh, max; the model's default when
+    // "") are optional.
+    MessageRequest(
+        model is string,
+        turns is @Turn,
+        max_tokens is int = 16000,
+        system is string = "",
+        tools is @ClaudeTool = [],
+        effort is string = ""
+    ) {
+        confirm model != "" && turns.size() > 0
+            else throw ClaudeFailure.malformed("a request needs a model and turns");
+        confirm max_tokens > 0 else throw ClaudeFailure.malformed("max_tokens must be positive");
+        self.model = model;
+        self.turns = turns;
+        self.max_tokens = max_tokens;
+        self.system = system;
+        self.tools = tools;
+        self.effort = effort;
+    }
+
+    // The request body.
+    json(stream is bool) is Json {
+        let base_fields is @JsonField = [
+            JsonField("model", model),
+            JsonField("max_tokens", max_tokens),
+            JsonField("messages", Json(items: turns.map() -> turn {
+                turn.json();
+            }))
+        ];
+        let told is @JsonField = if system == "": [] else: [JsonField("system", system)];
+        let tooled is @JsonField = if tools.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("tools", Json(items: tools.map() -> tool {
+                tool.json();
+            }))];
+        };
+        let paced is @JsonField = if effort == "" {
+            [];
+        }
+        else {
+            [JsonField("output_config", Json(JsonField("effort", effort)))];
+        };
+        let streamed is @JsonField = if stream: [JsonField("stream", true)] else: [];
+        Json(fields: base_fields + told + tooled + paced + streamed);
+    }
+}
+
+// One message of the conversation.
+role Turn {
+    // The message's JSON.
+    json() is Json;
+}
+
+// The user's text.
+object UserTurn does Turn {
+    has text is string;
+
+    // text from the user.
+    UserTurn(text is string) {
+        self.text = text;
+    }
+
+    // The message's JSON.
+    json() is Json {
+        Json(JsonField("role", "user"), JsonField("content", text));
+    }
+}
+
+// Assistant text written by hand, for a conversation's history.
+object AssistantTurn does Turn {
+    has text is string;
+
+    // text as the assistant's.
+    AssistantTurn(text is string) {
+        self.text = text;
+    }
+
+    // The message's JSON.
+    json() is Json {
+        Json(JsonField("role", "assistant"), JsonField("content", text));
+    }
+}
+
+// A reply of the model sent back as it came: every block, thinking and tool
+// use included, unchanged, as the API requires.
+object ReplyTurn does Turn {
+    has reply is ClaudeMessage;
+
+    // reply, for the next request.
+    ReplyTurn(reply is ClaudeMessage) {
+        self.reply = reply;
+    }
+
+    // The message's JSON.
+    json() is Json {
+        Json(JsonField("role", "assistant"), JsonField("content", reply.content()));
+    }
+}
+
+// The results of the tools a reply used, all in one user message, with
+// optional text after them.
+object ToolResultsTurn does Turn {
+    has results is @ToolResult;
+    has text is string;
+
+    // results, one for each ToolUse of the reply, then text when not "".
+    ToolResultsTurn(results is @ToolResult, text is string = "") {
+        confirm results.size() > 0
+            else throw ClaudeFailure.malformed("a tool results turn needs a result");
+        self.results = results;
+        self.text = text;
+    }
+
+    // The message's JSON.
+    json() is Json {
+        let blocks is @Json = results.map() -> result {
+            result.json();
+        };
+        let after is @Json = if text == "" {
+            [];
+        }
+        else {
+            [Json(JsonField("type", "text"), JsonField("text", text))];
+        };
+        Json(JsonField("role", "user"), JsonField("content", Json(items: blocks + after)));
+    }
+}
+
+// The result of one tool use.
+object ToolResult {
+    has id, content is string;
+    has failed is bool;
+
+    // content for the tool use tool_use_id; failed marks an error the model
+    // should see (is_error).
+    ToolResult(tool_use_id is string, content is string, failed is bool = false) {
+        id = tool_use_id;
+        self.content = content;
+        self.failed = failed;
+    }
+
+    // The block's JSON.
+    json() is Json {
+        let base_fields is @JsonField = [
+            JsonField("type", "tool_result"),
+            JsonField("tool_use_id", id),
+            JsonField("content", content)
+        ];
+        let marked is @JsonField = if failed: [JsonField("is_error", true)] else: [];
+        Json(fields: base_fields + marked);
+    }
+}
+
+// A tool the model may use, with its input's JSON Schema.
+object ClaudeTool {
+    has name, description is string;
+    has schema is Json;
+
+    // The tool name, described, taking input_schema.
+    ClaudeTool(name is string, description is string, input_schema is Json) {
+        self.name = name;
+        self.description = description;
+        schema = input_schema;
+    }
+
+    // The tool's JSON.
+    json() is Json {
+        Json(
+            JsonField("name", name),
+            JsonField("description", description),
+            JsonField("input_schema", schema)
+        );
+    }
+}
+
+// Why the model stopped.
+enum StopReason = (
+    // It finished its turn.
+    end_turn,
+    // It wants tools run: tool_uses().
+    tool_use,
+    // It reached max_tokens.
+    max_tokens,
+    // It produced one of the stop sequences.
+    stop_sequence,
+    // A long server-side turn paused; send the reply back to continue.
+    pause_turn,
+    // It declined; refusal() names the category.
+    refusal,
+    // Not stopped yet (a stream's first event) or a reason this package does not know.
+    other
+);
+
+// A reply of the model.
+object ClaudeMessage {
+    has json is Json;
+    has request is string;
+
+    // The message object, from the response with request_id.
+    ClaudeMessage(json is Json, request_id is string = "") {
+        confirm json.kind() == JsonKind.object_value && json.has("id") && json.has("content")
+            else throw ClaudeFailure.malformed("a message without id or content");
+        confirm json.get("content").kind() == JsonKind.array_value
+            else throw ClaudeFailure.malformed("a message whose content is not a list");
+        self.json = json;
+        request = request_id;
+    }
+
+    // Its id.
+    id() is string {
+        json.text("id");
+    }
+
+    // The model that wrote it.
+    model() is string {
+        json.maybe("model").text() else "";
+    }
+
+    // The request-id of the HTTP response, or "".
+    request_id() is string {
+        request;
+    }
+
+    // Why it stopped.
+    stop() is StopReason {
+        let reason = self.stop_reason();
+        if reason == "end_turn" {
+            StopReason.end_turn;
+        }
+        else if reason == "tool_use" {
+            StopReason.tool_use;
+        }
+        else if reason == "max_tokens" {
+            StopReason.max_tokens;
+        }
+        else if reason == "stop_sequence" {
+            StopReason.stop_sequence;
+        }
+        else if reason == "pause_turn" {
+            StopReason.pause_turn;
+        }
+        else if reason == "refusal" {
+            StopReason.refusal;
+        }
+        else {
+            StopReason.other;
+        }
+    }
+
+    // The stop reason as the API names it, or "".
+    stop_reason() is string {
+        if json.has("stop_reason") && json.get("stop_reason").kind() == JsonKind.string_value {
+            json.text("stop_reason");
+        }
+        else {
+            "";
+        }
+    }
+
+    // The category of a refusal (cyber, bio, …), or "".
+    refusal() is string {
+        if json.has("stop_details") && json.get("stop_details").kind() == JsonKind.object_value {
+            json.get("stop_details").maybe("category").text() else "";
+        }
+        else {
+            "";
+        }
+    }
+
+    // Its text blocks, joined in order.
+    text() is string {
+        self.blocks("text").map() -> block {
+            block.text("text");
+        }.join("");
+    }
+
+    // The tools it asked to use, in order.
+    tool_uses() is @ToolUse {
+        self.blocks("tool_use").map() -> block {
+            ToolUse(block);
+        };
+    }
+
+    // The tokens it used.
+    usage() is TokenUsage {
+        if json.has("usage") && json.get("usage").kind() == JsonKind.object_value {
+            TokenUsage(json.get("usage"));
+        }
+        else {
+            TokenUsage(Json(fields: []));
+        }
+    }
+
+    // Its content blocks as the API sent them.
+    content() is Json {
+        json.get("content");
+    }
+
+    // The whole message object.
+    json() is Json {
+        json;
+    }
+
+    hidden blocks(type is string) is @Json {
+        json.list("content").filter() -> block {
+            (block.maybe("type").text() else "") == type;
+        };
+    }
+}
+
+// A tool the model asked to use.
+object ToolUse {
+    has json is Json;
+
+    // The tool_use block.
+    ToolUse(json is Json) {
+        confirm json.has("id") && json.has("name") && json.has("input")
+            else throw ClaudeFailure.malformed("a tool use without id, name or input");
+        self.json = json;
+    }
+
+    // Its id, for ToolResult.
+    id() is string {
+        json.text("id");
+    }
+
+    // The tool's name.
+    name() is string {
+        json.text("name");
+    }
+
+    // The input, as JSON.
+    input() is Json {
+        json.get("input");
+    }
+}
+
+// Token counts of a reply.
+object TokenUsage {
+    has json is Json;
+
+    // The usage object.
+    TokenUsage(json is Json) {
+        self.json = json;
+    }
+
+    // Input tokens not read from or written to the cache.
+    input() is int {
+        json.maybe("input_tokens").int() else 0;
+    }
+
+    // Output tokens.
+    output() is int {
+        json.maybe("output_tokens").int() else 0;
+    }
+
+    // Input tokens read from the prompt cache.
+    cache_read() is int {
+        json.maybe("cache_read_input_tokens").int() else 0;
+    }
+
+    // Input tokens written to the prompt cache.
+    cache_creation() is int {
+        json.maybe("cache_creation_input_tokens").int() else 0;
+    }
+}
+
+// What a stream event is.
+enum StreamKind = (
+    // message_start: message(), the reply so far (no content yet).
+    started,
+    // content_block_start: block() at index().
+    block_started,
+    // A piece of text: text(), for the block at index().
+    text_delta,
+    // A piece of a tool use's input JSON: text(), for the block at index().
+    input_delta,
+    // content_block_stop: the block at index() is complete.
+    block_stopped,
+    // message_delta: stop_reason() and usage() so far.
+    message_delta,
+    // message_stop: the last event.
+    stopped,
+    // A keep-alive.
+    ping,
+    // An error event: error_type() and text(), its message.
+    error,
+    // Any other event or delta type: type() and delta_type() name it.
+    other
+);
+
+// One event of a stream.
+object StreamEvent {
+    has type is string;
+    has json is Json;
+
+    // The event of this type with data json.
+    StreamEvent(type is string, json is Json) {
+        self.type = type;
+        self.json = json;
+    }
+
+    // The event's type as the API names it.
+    type() is string {
+        type;
+    }
+
+    // The type of a content_block_delta's delta (text_delta, input_json_delta,
+    // thinking_delta, …), or "".
+    delta_type() is string {
+        if type == "content_block_delta" && json.has("delta") {
+            json.get("delta").maybe("type").text() else "";
+        }
+        else {
+            "";
+        }
+    }
+
+    // What it is.
+    kind() is StreamKind {
+        if type == "message_start" {
+            StreamKind.started;
+        }
+        else if type == "content_block_start" {
+            StreamKind.block_started;
+        }
+        else if type == "content_block_delta" && self.delta_type() == "text_delta" {
+            StreamKind.text_delta;
+        }
+        else if type == "content_block_delta" && self.delta_type() == "input_json_delta" {
+            StreamKind.input_delta;
+        }
+        else if type == "content_block_stop" {
+            StreamKind.block_stopped;
+        }
+        else if type == "message_delta" {
+            StreamKind.message_delta;
+        }
+        else if type == "message_stop" {
+            StreamKind.stopped;
+        }
+        else if type == "ping" {
+            StreamKind.ping;
+        }
+        else if type == "error" {
+            StreamKind.error;
+        }
+        else {
+            StreamKind.other;
+        }
+    }
+
+    // The text of a text delta, the partial JSON of an input delta, an
+    // error's message, or "".
+    text() is string {
+        let kind = self.kind();
+        if kind == StreamKind.text_delta {
+            json.get("delta").maybe("text").text() else "";
+        }
+        else if kind == StreamKind.input_delta {
+            json.get("delta").maybe("partial_json").text() else "";
+        }
+        else if kind == StreamKind.error {
+            self.failure().maybe("message").text() else "";
+        }
+        else {
+            "";
+        }
+    }
+
+    // The type of an error event (overloaded_error, api_error, …), or "".
+    error_type() is string {
+        if type == "error": self.failure().maybe("type").text() else "" else: "";
+    }
+
+    // The content block index of a block event.
+    index() is int {
+        json.maybe("index").int() else 0;
+    }
+
+    // The block of a block_started event.
+    block() is Json {
+        confirm json.has("content_block")
+            else throw ClaudeFailure.malformed(type + " without content_block");
+        json.get("content_block");
+    }
+
+    // The reply so far of a started event.
+    message() is ClaudeMessage {
+        confirm json.has("message") else throw ClaudeFailure.malformed(type + " without message");
+        ClaudeMessage(json.get("message"));
+    }
+
+    // The stop reason of a message_delta event, or "".
+    stop_reason() is string {
+        if json.has("delta")
+            && json.get("delta").has("stop_reason")
+            && json.get("delta").get("stop_reason").kind() == JsonKind.string_value {
+            json.get("delta").text("stop_reason");
+        }
+        else {
+            "";
+        }
+    }
+
+    // The usage of a message_delta event (cumulative).
+    usage() is TokenUsage {
+        if json.has("usage") && json.get("usage").kind() == JsonKind.object_value {
+            TokenUsage(json.get("usage"));
+        }
+        else {
+            TokenUsage(Json(fields: []));
+        }
+    }
+
+    // The data as sent.
+    json() is Json {
+        json;
+    }
+
+    hidden failure() is Json {
+        if json.has("error") && json.get("error").kind() == JsonKind.object_value {
+            json.get("error");
+        }
+        else {
+            Json(fields: []);
+        }
+    }
+}
+
+// A streamed reply: its events in order, and the message they make. It keeps
+// the client and the HTTP response whose body it reads, so the connection
+// stays open while the stream lives, even when the Claude object is gone.
+object MessageStream {
+    has client is Exchanging;
+    has reply is ClientResponse;
+    has events is ServerEvents;
+    has request is string;
+    has begun is Atomic<@Json>;
+    has blocks is Atomic<@Json>;
+    has pieces is Atomic<@StreamPiece>;
+    has closing is Atomic<@Json>;
+    has failure is Atomic<@StreamEvent>;
+    has finished is Atomic<bool>;
+
+    // The events read from reply's text/event-stream body, sent by client;
+    // request_id is the response's.
+    MessageStream(
+        client is Exchanging,
+        reply is ClientResponse,
+        events is ServerEvents,
+        request_id is string = ""
+    ) {
+        self.client = client;
+        self.reply = reply;
+        self.events = events;
+        request = request_id;
+        let no_json is @Json = [];
+        let no_pieces is @StreamPiece = [];
+        let no_events is @StreamEvent = [];
+        begun = Atomic(no_json);
+        blocks = Atomic(no_json);
+        pieces = Atomic(no_pieces);
+        closing = Atomic(no_json);
+        failure = Atomic(no_events);
+        finished = Atomic(false);
+    }
+
+    // The request-id of the HTTP response, or "".
+    request_id() is string {
+        request;
+    }
+
+    // The next event; MessageStreamEnded after the last.
+    async event() is StreamEvent {
+        let arrived = try {
+            await events.event();
+        }
+        catch e is EventStreamEnded {
+            throw MessageStreamEnded.ended;
+        };
+        let parsed = ClaudeJson(arrived::Event::data).root();
+        let type = if arrived::Event::event != "" && arrived::Event::event != "message" {
+            arrived::Event::event;
+        }
+        else {
+            parsed.maybe("type").text() else "";
+        };
+        let event = StreamEvent(type, parsed);
+        self.assembled(event);
+        event;
+    }
+
+    // The whole reply: reads the events left and assembles every block, text,
+    // tool input and thinking included. An error event is thrown as
+    // ClaudeFailure; a stream that ends before message_stop is malformed.
+    async message() is ClaudeMessage {
+        loop {
+            last if finished.value() || failure.value().size() > 0;
+            let read = try {
+                await self.event();
+                true;
+            }
+            catch e is MessageStreamEnded {
+                false;
+            };
+            last if !read;
+        }
+        if failure.value().size() > 0 {
+            let broken = failure.value()[0];
+            let kind = broken.error_type();
+            if kind == "overloaded_error" {
+                throw ClaudeFailure.overloaded(request);
+            }
+            if kind == "rate_limit_error" {
+                throw ClaudeFailure.rate_limited(0, request);
+            }
+            throw ClaudeFailure.api(200, kind, broken.text(), request);
+        }
+        confirm finished.value() && begun.value().size() > 0
+            else throw ClaudeFailure.malformed("the stream ended before message_stop");
+        let content is @Json = (0..blocks.value().size()).map() -> index {
+            self.whole(index);
+        };
+        let start = begun.value()[0];
+        let ending = if closing.value().size() > 0: closing.value()[0] else: Json(fields: []);
+        let delta = if ending.has("delta") && ending.get("delta").kind() == JsonKind.object_value {
+            ending.get("delta");
+        }
+        else {
+            Json(fields: []);
+        };
+        let started_usage = if start.has("usage")
+            && start.get("usage").kind() == JsonKind.object_value {
+            start.get("usage");
+        }
+        else {
+            Json(fields: []);
+        };
+        let usage = if ending.has("usage") && ending.get("usage").kind() == JsonKind.object_value {
+            started_usage.merged(ending.get("usage"));
+        }
+        else {
+            started_usage;
+        };
+        let rebuilt = start.merged(delta).merged(
+            Json(JsonField("content", Json(items: content)), JsonField("usage", usage))
+        );
+        ClaudeMessage(json: rebuilt, request_id: request);
+    }
+
+    // Stops reading; the server sees the connection close.
+    close() is void {
+        events.close();
+    }
+
+    hidden assembled(event is StreamEvent) is void {
+        let kind = event.kind();
+        if kind == StreamKind.started {
+            begun.replace([event.message().json()]);
+        }
+        else if kind == StreamKind.block_started {
+            blocks.replace(blocks.value() + [event.block()]);
+        }
+        else if kind == StreamKind.message_delta {
+            closing.replace([event.json()]);
+        }
+        else if kind == StreamKind.stopped {
+            finished.replace(true);
+        }
+        else if kind == StreamKind.error {
+            failure.replace([event]);
+        }
+        else if event.type() == "content_block_delta" {
+            let delta = event.json().get("delta");
+            let field = StreamPiece(index: event.index(), name: "", text: "").field(
+                event.delta_type()
+            );
+            if field != "" {
+                pieces.replace(
+                    pieces.value() + [
+                        StreamPiece(
+                            index: event.index(),
+                            name: field,
+                            text: delta.maybe(field).text() else ""
+                        )
+                    ]
+                );
+            }
+        }
+    }
+
+    hidden joined(index is int, name is string) is string {
+        pieces.value().filter() -> piece {
+            piece.at(index, name);
+        }.map() -> piece {
+            piece.text();
+        }.join("");
+    }
+
+    hidden whole(index is int) is Json {
+        let block = blocks.value()[index];
+        let type = block.maybe("type").text() else "";
+        if type == "text" {
+            block.merged(Json(JsonField("text", self.joined(index, "text"))));
+        }
+        else if type == "tool_use" {
+            let partial = self.joined(index, "partial_json");
+            if partial == "" {
+                block;
+            }
+            else {
+                block.merged(Json(JsonField("input", ClaudeJson(partial).root())));
+            }
+        }
+        else if type == "thinking" {
+            block.merged(
+                Json(
+                    JsonField("thinking", self.joined(index, "thinking")),
+                    JsonField("signature", self.joined(index, "signature"))
+                )
+            );
+        }
+        else {
+            block;
+        }
+    }
+}
+
+// A piece of a block: a delta's text for one field of the block at index.
+hidden object StreamPiece {
+    has index is int;
+    has name, text is string;
+
+    StreamPiece(index is int, name is string, text is string) {
+        self.index = index;
+        self.name = name;
+        self.text = text;
+    }
+
+    // The block field a delta type adds to, or "" for one not assembled.
+    field(delta_type is string) is string {
+        if delta_type == "text_delta" {
+            "text";
+        }
+        else if delta_type == "input_json_delta" {
+            "partial_json";
+        }
+        else if delta_type == "thinking_delta" {
+            "thinking";
+        }
+        else if delta_type == "signature_delta" {
+            "signature";
+        }
+        else {
+            "";
+        }
+    }
+
+    at(index is int, name is string) is bool {
+        self.index == index && self.name == name;
+    }
+
+    text() is string {
+        text;
+    }
+}
+
+hidden object ClaudeJson {
+    has text is string;
+
+    ClaudeJson(text is string) {
+        self.text = text;
+    }
+
+    root() is Json {
+        try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            throw ClaudeFailure.malformed("an answer that is not JSON");
+        };
+    }
+}
+
+hidden object ClaudeAnswer {
+    has reply is ClientResponse;
+
+    ClaudeAnswer(reply is ClientResponse) {
+        self.reply = reply;
+    }
+
+    // The request-id header, or fallback.
+    request_id(fallback is string) is string {
+        reply::Head::headers.maybe("request-id").text() else fallback;
+    }
+
+    checked(text is string) is void {
+        let status = StatusCode(reply::Head::status).number();
+        if status >= 200 && status < 300 {
+            return;
+        }
+        let parsed = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            Json(fields: []);
+        };
+        let body_request = if parsed.kind() == JsonKind.object_value {
+            parsed.maybe("request_id").text() else "";
+        }
+        else {
+            "";
+        };
+        let request = self.request_id(body_request);
+        if status == 429 {
+            let wait = try {
+                Number(reply::Head::headers.maybe("retry-after").text() else "0").int();
+            }
+            catch e is Error {
+                0;
+            };
+            throw ClaudeFailure.rate_limited(wait, request);
+        }
+        if status == 529 {
+            throw ClaudeFailure.overloaded(request);
+        }
+        if status == 401 {
+            throw ClaudeFailure.unauthorized(request);
+        }
+        let failure = if parsed.kind() == JsonKind.object_value
+            && parsed.has("error")
+            && parsed.get("error").kind() == JsonKind.object_value {
+            parsed.get("error");
+        }
+        else {
+            Json(fields: []);
+        };
+        throw ClaudeFailure.api(
+            status,
+            failure.maybe("type").text() else "",
+            failure.maybe("message").text() else "HTTP " + status.string(),
+            request
+        );
+    }
+}
+
+test "a request says what the API reads, a tool round trip included" {
+    let weather = ClaudeTool(
+        name: "weather",
+        description: "Weather in a city",
+        input_schema: ParsedJson(
+            "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+        ).root()
+    );
+    let reply = ClaudeMessage(
+        ParsedJson(
+            "{\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{\"city\":\"Oslo\"}}],\"stop_reason\":\"tool_use\"}"
+        ).root()
+    );
+    let request = MessageRequest(
+        model: "claude-opus-5-5",
+        turns: [
+            UserTurn("Weather in Oslo?"),
+            ReplyTurn(reply),
+            ToolResultsTurn(
+                results: [
+                    ToolResult(tool_use_id: "toolu_1", content: "3 C"),
+                    ToolResult(tool_use_id: "toolu_2", content: "no such city", failed: true)
+                ]
+            )
+        ],
+        max_tokens: 1024,
+        system: "Be brief.",
+        tools: [weather],
+        effort: "low"
+    );
+    test.is(
+        request.json(true).string(),
+        "{\"model\":\"claude-opus-5-5\",\"max_tokens\":1024,\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Oslo?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{\"city\":\"Oslo\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"3 C\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_2\",\"content\":\"no such city\",\"is_error\":true}]}],\"system\":\"Be brief.\",\"tools\":[{\"name\":\"weather\",\"description\":\"Weather in a city\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"output_config\":{\"effort\":\"low\"},\"stream\":true}"
+    );
+    test.is(
+        MessageRequest(model: "m", turns: [UserTurn("x")]).json(false).string(),
+        "{\"model\":\"m\",\"max_tokens\":16000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}"
+    );
+    test.throws(ClaudeFailure) {
+        MessageRequest(model: "m", turns: []);
+    };
+}
+
+test "a reply is read into its stop reason, text, tool uses and usage" {
+    let done = ClaudeMessage(
+        json: ParsedJson(
+            "{\"id\":\"msg_2\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"},{\"type\":\"text\",\"text\":\"Hel\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{\"city\":\"Oslo\"}},{\"type\":\"text\",\"text\":\"lo\"}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":0}}"
+        ).root(),
+        request_id: "req_9"
+    );
+    test.ok(done.stop() == StopReason.tool_use);
+    test.is(done.text(), "Hello");
+    test.is(done.tool_uses()[0].input().text("city"), "Oslo");
+    test.is(done.usage().input() + done.usage().output() + done.usage().cache_read(), 112);
+    test.is(done.request_id(), "req_9");
+    test.is(done.model(), "claude-opus-5-5");
+    let refused = ClaudeMessage(
+        ParsedJson(
+            "{\"id\":\"msg_3\",\"content\":[],\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"}}"
+        ).root()
+    );
+    test.ok(refused.stop() == StopReason.refusal);
+    test.is(refused.refusal(), "cyber");
+    let unknown = ClaudeMessage(
+        ParsedJson(
+            "{\"id\":\"msg_4\",\"content\":[],\"stop_reason\":\"model_context_window_exceeded\"}"
+        ).root()
+    );
+    test.ok(unknown.stop() == StopReason.other);
+    test.is(unknown.stop_reason(), "model_context_window_exceeded");
+    test.throws(ClaudeFailure) {
+        ClaudeMessage(ParsedJson("{\"id\":\"msg_5\"}").root());
+    };
+}
+
+test "stream events say what they are" {
+    let delta = (data is string) is StreamEvent {
+        StreamEvent("content_block_delta", ParsedJson(data).root());
+    };
+    test.ok(delta("{\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}").kind() ==
+        StreamKind.text_delta);
+    test.is(
+        delta(
+            "{\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"ci\"}}"
+        ).text(),
+        "{\"ci"
+    );
+    let thinking = delta(
+        "{\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}"
+    );
+    test.ok(thinking.kind() == StreamKind.other);
+    test.is(thinking.delta_type(), "thinking_delta");
+    let failure = StreamEvent(
+        "error",
+        ParsedJson(
+            "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"
+        ).root()
+    );
+    test.is(failure.error_type() + " " + failure.text(), "overloaded_error Overloaded");
+    let ending = StreamEvent(
+        "message_delta",
+        ParsedJson(
+            "{\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}"
+        ).root()
+    );
+    test.is(ending.stop_reason(), "end_turn");
+    test.is(ending.usage().output(), 12);
+    test.ok(StreamEvent("content_block_spark", Json(fields: [])).kind() == StreamKind.other);
+}

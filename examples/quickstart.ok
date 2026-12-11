@@ -1,0 +1,66 @@
+module quickstart;
+
+// Streams Claude's answer to a prompt and prints it as it comes, then why it
+// stopped and the tokens used. ANTHROPIC_API_KEY is the key; ANTHROPIC_MODEL
+// the model (claude-opus-5-5 by default); ANTHROPIC_BASE_URL another endpoint
+// (the tests' fake). The prompt is the first argument.
+
+import "pkg/claude/src/claude" take Claude, MessageRequest, UserTurn, ClaudeFailure, StreamKind,
+    MessageStreamEnded;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "io/stdout" take Stdout, Stderr;
+
+async main() is int {
+    let environment = Environment();
+    let claude = Claude(
+        key: environment.text("ANTHROPIC_API_KEY"),
+        base: environment.maybe("ANTHROPIC_BASE_URL").text() else "https://api.anthropic.com",
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let arguments = ProcessArguments().strings();
+    let prompt = if arguments.size() > 0: arguments[0] else: "Say hello in five words.";
+    let request = MessageRequest(
+        model: environment.maybe("ANTHROPIC_MODEL").text() else "claude-opus-5-5",
+        turns: [UserTurn(prompt)],
+        max_tokens: 1024
+    );
+    let out = Stdout();
+    try {
+        let stream = await claude.stream(request);
+        loop {
+            let event = try {
+                await stream.event();
+            }
+            catch e is MessageStreamEnded {
+                last;
+            };
+            if event.kind() == StreamKind.text_delta {
+                out.write(event.text());
+            }
+            last if event.kind() == StreamKind.stopped || event.kind() == StreamKind.error;
+        }
+        let whole = await stream.message();
+        out.writeln("");
+        out.writeln(
+            "(",
+            whole.stop_reason(),
+            "; tokens: ",
+            whole.usage().input().string(),
+            " in, ",
+            whole.usage().output().string(),
+            " out)"
+        );
+        0;
+    }
+    catch ClaudeFailure.rate_limited(seconds, request_id) {
+        Stderr().writeln("rate limited: retry in ", seconds.string(), " s (", request_id, ")");
+        2;
+    }
+    catch ClaudeFailure.overloaded(request_id) {
+        Stderr().writeln("overloaded: retry later (", request_id, ")");
+        2;
+    };
+}
