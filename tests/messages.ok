@@ -1,0 +1,283 @@
+module messages_suite;
+
+// The client against the fake of tests/fake.ok on 127.0.0.1: whole replies,
+// failures, a stream cut through lines and assembled into a message, an error
+// in a stream, a stream cut short and a cancelled stream. No real key and no
+// network beyond 127.0.0.1.
+
+import "fake" take FakeMessages;
+import "pkg/claude/src/claude" take Claude, MessageRequest, UserTurn, ReplyTurn, ToolResultsTurn,
+    ToolResult, ClaudeFailure, StopReason, StreamKind, MessageStreamEnded, StreamEvent,
+    MessageStream;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "net/tcp" take TcpListening;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+
+hidden object Fixture {
+    has server is HttpServer;
+    has api is FakeMessages;
+
+    Fixture(server is HttpServer, api is FakeMessages) {
+        self.server = server;
+        self.api = api;
+    }
+
+    claude(key is string) is Claude {
+        Claude(
+            key: key,
+            base: "http://127.0.0.1:" + server::Local::port.string(),
+            client: HttpClient(endpoints: LoopbackEndpoints())
+        );
+    }
+
+    api() is FakeMessages {
+        api;
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 10.rat()));
+    }
+}
+
+hidden object Fixtures {
+    Fixtures();
+
+    async started() is Fixture {
+        let api = FakeMessages(SystemClock());
+        let server = HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: api,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+        Fixture(server: server, api: api);
+    }
+}
+
+// Every event of a stream until its end.
+hidden object Drain {
+    has stream is MessageStream;
+
+    Drain(stream is MessageStream) {
+        self.stream = stream;
+    }
+
+    async all() is @StreamEvent {
+        let empty is @StreamEvent = [];
+        let found = Atomic(empty);
+        loop {
+            let event = try {
+                await stream.event();
+            }
+            catch e is MessageStreamEnded {
+                last;
+            };
+            found.replace(found.value() + [event]);
+        }
+        found.value();
+    }
+}
+
+hidden object Ask {
+    Ask();
+
+    request(model is string) is MessageRequest {
+        MessageRequest(model: model, turns: [UserTurn("Hi")], max_tokens: 256);
+    }
+}
+
+async test "a whole reply is typed, with its tool uses, usage and request id" {
+    let fixture = await Fixtures().started();
+    let claude = fixture.claude("test-key");
+    let reply = await claude.message(Ask().request("claude-test"));
+    test.ok(reply.stop() == StopReason.tool_use);
+    test.is(reply.text(), "Let me check.");
+    test.is(reply.tool_uses()[0].name(), "weather");
+    test.is(reply.tool_uses()[0].input().text("city"), "Oslo");
+    test.is(reply.usage().input() + reply.usage().output(), 15);
+    test.is(reply.request_id(), "req_1");
+    test.ok(fixture.api().seen()[0].starts_with("test-key 2026-10-21 {\"model\":\"claude-test\""));
+    // The tool round trip: the reply goes back unchanged, then the result.
+    let round_trip = MessageRequest(
+        model: "claude-test",
+        turns: [
+            UserTurn("Hi"),
+            ReplyTurn(reply),
+            ToolResultsTurn(
+                results: [ToolResult(tool_use_id: reply.tool_uses()[0].id(), content: "3 C")]
+            )
+        ]
+    );
+    await claude.message(round_trip);
+    test.ok(
+        fixture.api().seen()[1].contains(
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Let me check.\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{\"city\":\"Oslo\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"3 C\"}]}"
+        )
+    );
+    await fixture.close();
+}
+
+// The failure a call ends in, as text.
+hidden object Failed {
+    has fixture is Fixture;
+
+    Failed(fixture is Fixture) {
+        self.fixture = fixture;
+    }
+
+    async outcome(model is string, key is string) is string {
+        try {
+            await fixture.claude(key).message(Ask().request(model));
+            "answered";
+        }
+        catch ClaudeFailure.rate_limited(seconds, request) {
+            "rate_limited " + seconds.string() + " " + request;
+        }
+        catch ClaudeFailure.overloaded(request) {
+            "overloaded " + request;
+        }
+        catch ClaudeFailure.unauthorized(request) {
+            "unauthorized " + request;
+        }
+        catch ClaudeFailure.api(status, kind, message, request) {
+            status.string() + " " + kind + " " + message + " " + request;
+        };
+    }
+}
+
+async test "rate limits, overload, a wrong key and API errors are distinct failures" {
+    let fixture = await Fixtures().started();
+    let claude = fixture.claude("test-key");
+    test.is(await Failed(fixture).outcome("rate", "test-key"), "rate_limited 7 req_1");
+    test.is(await Failed(fixture).outcome("busy", "test-key"), "overloaded req_1");
+    test.is(await Failed(fixture).outcome("claude-test", "other-key"), "unauthorized req_1");
+    test.is(
+        await Failed(fixture).outcome("bad", "test-key"),
+        "400 invalid_request_error max_tokens: must be positive req_1"
+    );
+    // A stream that fails before its first event fails the same way.
+    let streamed = try {
+        await claude.stream(Ask().request("busy"));
+        "streamed";
+    }
+    catch ClaudeFailure.overloaded(request) {
+        "overloaded " + request;
+    };
+    test.is(streamed, "overloaded req_1");
+    await fixture.close();
+}
+
+async test "a stream cut through lines gives whole events and assembles the message" {
+    let fixture = await Fixtures().started();
+    let stream = await fixture.claude("test-key").stream(Ask().request("stream-ok"));
+    let events = await Drain(stream).all();
+    let deltas is @string = events.filter() -> event {
+        event.kind() == StreamKind.text_delta;
+    }.map() -> event {
+        event.text();
+    };
+    test.is(deltas.join(""), "Hello");
+    test.is(
+        events.filter() -> event {
+            event.kind() == StreamKind.input_delta;
+        }.map() -> event {
+            event.text();
+        }.join(""),
+        "{\"city\":\"Oslo\"}"
+    );
+    test.is(
+        events.filter() -> event {
+            event.kind() == StreamKind.other;
+        }.map() -> event {
+            event.type() + "/" + event.delta_type();
+        },
+        [
+            "content_block_delta/thinking_delta",
+            "content_block_delta/signature_delta",
+            "content_block_spark/"
+        ]
+    );
+    test.ok(events[1].kind() == StreamKind.ping);
+    test.ok(events[events.size() - 1].kind() == StreamKind.stopped);
+    let whole = await stream.message();
+    test.ok(whole.stop() == StopReason.tool_use);
+    test.is(whole.text(), "Hello");
+    test.is(whole.tool_uses()[0].input().text("city"), "Oslo");
+    test.is(whole.usage().input(), 3);
+    test.is(whole.usage().output(), 9);
+    test.is(whole.request_id(), "req_2");
+    test.is(
+        whole.content().string(),
+        "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"},{\"type\":\"text\",\"text\":\"Hello\"},{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"weather\",\"input\":{\"city\":\"Oslo\"}}]"
+    );
+    test.ok(fixture.api().seen()[0].contains("\"stream\":true"));
+    await fixture.close();
+}
+
+async test "message() reads the events left after some were read by hand" {
+    let fixture = await Fixtures().started();
+    let stream = await fixture.claude("test-key").stream(Ask().request("stream-text"));
+    test.ok((await stream.event()).kind() == StreamKind.started);
+    let whole = await stream.message();
+    test.is(whole.text(), "Hello");
+    test.ok(whole.stop() == StopReason.end_turn);
+    await fixture.close();
+}
+
+async test "an error inside a stream is an event, and message() throws it" {
+    let fixture = await Fixtures().started();
+    let events = await Drain(await fixture.claude("test-key").stream(Ask().request("stream-error")))
+        .all();
+    test.is(events.size(), 2);
+    test.ok(events[1].kind() == StreamKind.error);
+    test.is(events[1].error_type() + " " + events[1].text(), "overloaded_error Overloaded");
+    let thrown = try {
+        await (await fixture.claude("test-key").stream(Ask().request("stream-error"))).message();
+        "assembled";
+    }
+    catch ClaudeFailure.overloaded(request) {
+        "overloaded " + request;
+    };
+    test.is(thrown, "overloaded req_2");
+    await fixture.close();
+}
+
+async test "a stream that ends before message_stop is malformed" {
+    let fixture = await Fixtures().started();
+    let thrown = try {
+        await (await fixture.claude("test-key").stream(Ask().request("stream-short"))).message();
+        "assembled";
+    }
+    catch ClaudeFailure.malformed(reason) {
+        reason;
+    };
+    test.is(thrown, "the stream ended before message_stop");
+    await fixture.close();
+}
+
+async test "a stalled stream is cancelled by a deadline and closed" {
+    let fixture = await Fixtures().started();
+    let stream = await fixture.claude("test-key").stream(Ask().request("stream-stall"));
+    test.ok((await stream.event()).kind() == StreamKind.started);
+    let waited = Within(
+        origin: stream.event(),
+        limit: Duration(seconds: rat(3, 10)),
+        clock: SystemClock()
+    );
+    let outcome = try {
+        await waited.outcome();
+        "event";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    stream.close();
+    await fixture.close();
+}
