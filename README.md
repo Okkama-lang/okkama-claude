@@ -8,7 +8,7 @@ A typed client of the [Claude Messages API](https://docs.claude.com/en/api/messa
 
 It is pure Okkama over std's HTTP client and its server-sent events reader, and needs Okkama 0.7.5 or later.
 
-```okkama
+```typescript
 let claude = Claude(key: Environment().text("ANTHROPIC_API_KEY"));
 let reply = await claude.message(MessageRequest(model: "claude-opus-5-5", turns: [UserTurn("Hi")]));
 Stdout().writeln(reply.text());
